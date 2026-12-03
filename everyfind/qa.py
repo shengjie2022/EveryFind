@@ -284,10 +284,6 @@ def _best_sentence_for(hits: list[dict], probe: str,
     return out[:max_items]
 
 
-def _digits(s: str) -> set[str]:
-    return set(re.findall(r"\d+(?:\.\d+)?", (s or "").replace(",", "")))
-
-
 def _extractive_answer(hits: list[dict], query: str,
                       probes: list[str] | None = None,
                       mode: str = "single",
@@ -301,23 +297,14 @@ def _extractive_answer(hits: list[dict], query: str,
     probe_hits = probe_hits or {}
     lines: list[str] = []
     used: list[int] = []
-    seen: set[str] = set()
-    seen_digits: list[set[str]] = []
+    seen: set[tuple[str, str]] = set()
     index_of = {h["chunk_id"]: n for n, h in enumerate(hits, 1)}
 
-    def add(idx: int, sent: str) -> None:
-        key = re.sub(r"\s+", "", sent)[:40]
+    def add(idx: int, sent: str, topic: str = "") -> None:
+        key = (topic, re.sub(r"\s+", "", sent))
         if key in seen:
             return
-        dg = _digits(sent)
-        # 只在「数字集合完全一致」时判为重复事实。
-        # 早先用集合子集判定（dg <= prev），会把「第 4 周开始验收」
-        # 这类被前一句「共 8 天，第 4 周」包含的不同事实误杀。
-        if dg and any(dg == prev for prev in seen_digits):
-            return  # 数字完全一致，说明是同一事实的重复表述
         seen.add(key)
-        if dg:
-            seen_digits.append(dg)
         sent = sent.strip()
         if len(sent) > 240:
             sent = sent[:240] + "…"
@@ -334,7 +321,7 @@ def _extractive_answer(hits: list[dict], query: str,
             main_idx = index_of.get(pool[pos - 1]["chunk_id"])
             if main_idx is None:
                 continue
-            add(main_idx, sent)
+            add(main_idx, sent, probe)
     elif mode == "multi":
         combined = " ".join(probes)
         grams = set(textutil.char_bigrams(combined))
@@ -478,7 +465,16 @@ def answer(question: str, cfg: dict | None = None, top_k: int | None = None,
             ]
             text, error = llm.chat(messages, cfg)
             if text:
-                mode = "llm"
+                refs = [int(m) for m in _CITE_RE.findall(text)]
+                if refs and all(1 <= n <= len(citations) for n in refs):
+                    mode = "llm"
+                elif re.fullmatch(r"资料中未找到相关内容[。.!！]?", text.strip()):
+                    # 明确的无答案声明本身没有需要引用的事实。
+                    mode = "empty"
+                    text = "资料中未找到相关内容。"
+                else:
+                    error = "模型回答缺少有效引用或引用编号越界"
+                    text = ""
             else:
                 # 调了模型却什么都没拿到 —— 必须算「失败」，
                 # 否则会落成「未接入模型」，把调用过说成没配置
@@ -486,15 +482,16 @@ def answer(question: str, cfg: dict | None = None, top_k: int | None = None,
                     error = "模型返回了空内容"
                 text = ""
 
-        if mode != "llm":
+        if mode == "empty":
+            citations = []
+            cited = []
+        elif mode != "llm":
             text, used = _extractive_answer(hits, query, probes, plan_mode, seg_hits)
             if not text:
                 text = "资料中未找到可直接回答的内容，请换个问法或补充相关文件。"
             cited = used
         else:
             cited = sorted({int(m) for m in _CITE_RE.findall(text) if 1 <= int(m) <= len(citations)})
-            if not cited:
-                cited = list(range(1, min(len(citations), 3) + 1))
 
     files = []
     seen: set[int] = set()
@@ -520,7 +517,7 @@ def answer(question: str, cfg: dict | None = None, top_k: int | None = None,
     degraded = bool(error)
     if mode == "computed":
         text = f"{text}\n\n（表格聚合计算结果：按表中原始数值计算，未使用模型。）"
-    elif mode != "llm":
+    elif mode not in ("llm", "empty"):
         if degraded:
             text = f"{text}\n\n（模型调用失败，已降级为资料原文摘录。{error}）"
         else:

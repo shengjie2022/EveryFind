@@ -55,8 +55,32 @@ def main() -> int:
 
     db.init_db()
     if args.rebuild:
+        from everyfind.indexer import IndexManager
+        manager = IndexManager.instance()
+        scanned = []
+        for root in db.list_roots():
+            path = Path(root["path"])
+            if not path.exists():
+                print(f"✗ 无法重建：资料源不存在：{path}")
+                return 1
+            try:
+                files = manager.scan_root(str(path), root["kind"])
+            except OSError as exc:
+                print(f"✗ 无法重建：扫描失败：{exc}")
+                return 1
+            scanned.append((root, files))
+        uploads = config.data_dir() / "uploads"
+        if uploads.exists():
+            try:
+                scanned.append(({"path": str(uploads), "kind": "upload"},
+                                manager.scan_root(str(uploads), "folder")))
+            except OSError as exc:
+                print(f"✗ 无法重建：上传目录扫描失败：{exc}")
+                return 1
         db.reset_db()
-        print("· 已清空索引库")
+        for root, files in scanned:
+            manager.enqueue(files, root["kind"], root=root["path"])
+        print(f"· 已清空索引并重新扫描资料源，发现 {sum(len(files) for _, files in scanned)} 个文件")
 
     port = pick_port(args.port, args.host)
     if not port:

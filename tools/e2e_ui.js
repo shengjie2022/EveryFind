@@ -229,8 +229,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const D = ${JSON.stringify(d)};
       const q = encodeURIComponent('预算');
       const inDir = (p) => (p || '').indexOf('/' + D + '/') >= 0 || (p || '').indexOf('\\\\' + D + '\\\\') >= 0;
-      const un = await (await fetch('/api/search?q=' + q + '&limit=300')).json();
-      const sc = await (await fetch('/api/search?q=' + q + '&limit=300&dir=' + encodeURIComponent(D))).json();
+      const un = await (await fetch('/api/search?q=' + q + '&limit=200')).json();
+      const sc = await (await fetch('/api/search?q=' + q + '&limit=200&dir=' + encodeURIComponent(D))).json();
       const dom = Array.from(document.querySelectorAll('#results .result')).map(e => String(e.dataset.chunk));
       const scSet = new Set((sc.hits || []).map(h => String(h.chunk_id)));
       const unHits = un.hits || [], scHits = sc.hits || [];
@@ -271,6 +271,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const histCount = await evaluate(`document.querySelectorAll('#hi-body .hi-item').length`);
   check('历史里有记录', histCount > 0, histCount + ' 条');
   check('历史显示模式徽章', await evaluate(`!!document.querySelector('#hi-body .hi-mode')`));
+  const historyAnswer = await evaluate(`(async () => {
+    const r = await (await fetch('/api/history?limit=1')).json();
+    return r.items[0]?.answer || '';
+  })()`);
+  check('历史可打开完整回答', await realClick('#hi-body [data-view-history]'));
+  check('完整回答显示在聊天区', historyAnswer && (await lastAnswer('.answer-body')).includes(historyAnswer.slice(0, 12)));
+  await realClick('#btn-history');
+  await sleep(400);
   await realClick('#hi-body .hi-q');
   await sleep(500);
   const filled = await evaluate(`document.querySelector('#ask-input').value`);
@@ -306,6 +314,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await realClick('#filelist .file-item');
     await sleep(900);
     check('点文件出现范围条', await evaluate(`!document.querySelector('#scope-bar').classList.contains('hidden')`));
+    check('当前文件在资料库中高亮', await evaluate(`document.querySelector('#filelist .file-item[data-file="${fileItem.id}"]').classList.contains('active')`));
     const nm = await evaluate(`document.querySelector('#scope-name').textContent`);
     check('范围条显示文件名', nm === fileItem.name, nm);
     await realClick('#src-close');
@@ -345,6 +354,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   console.log('\n=== 8. 控制台 ===');
   check('无 JS 报错', consoleErrors.length === 0, consoleErrors.slice(0, 3).join(' | '));
   check('页面未发生意外跳转', navs.every((u) => u.startsWith(URL_APP.replace(/\/$/, ''))), navs.join(' | '));
+
+  console.log('\n=== 9. 窄屏布局 ===');
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(400);
+  const mobile = await evaluate(`(() => {
+    const side = document.querySelector('.sidebar').getBoundingClientRect();
+    const main = document.querySelector('.main').getBoundingClientRect();
+    const composer = document.querySelector('.composer-box').getBoundingClientRect();
+    return { width: innerWidth, scroll: document.documentElement.scrollWidth,
+      drawerHidden: side.right <= 0, drawerInert: document.querySelector('.sidebar').inert,
+      mainFull: main.left === 0 && main.right === innerWidth,
+      composerFits: composer.left >= 0 && composer.right <= innerWidth };
+  })()`);
+  check('手机宽度无横向溢出', mobile.width === 390 && mobile.scroll <= 390, JSON.stringify(mobile));
+  check('手机问答区占满宽度且资料抽屉默认隐藏', mobile.drawerHidden && mobile.drawerInert && mobile.mainFull && mobile.composerFits, JSON.stringify(mobile));
+  await realClick('#btn-library');
+  check('手机资料抽屉可打开', await evaluate(`(() => {
+    const side = document.querySelector('.sidebar').getBoundingClientRect();
+    return side.left >= -1 && side.right > 200 && !document.querySelector('.sidebar').inert && document.querySelector('#btn-library').getAttribute('aria-expanded') === 'true';
+  })()`));
+  await realClick('#btn-library-close');
+  check('手机资料抽屉可关闭', await evaluate(`(() => {
+    const side = document.querySelector('.sidebar').getBoundingClientRect();
+    return side.right <= 0 && document.querySelector('#btn-library').getAttribute('aria-expanded') === 'false';
+  })()`));
+  await send('Emulation.clearDeviceMetricsOverride');
 
   ws.close();
   proc.kill();

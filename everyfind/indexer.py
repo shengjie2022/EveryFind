@@ -213,6 +213,7 @@ class IndexManager:
                         self.progress["total"] = 0
                         self.progress["done"] = 0
                         self.progress["state"] = "idle"
+        db.close_thread_connection()
 
     def _index_one(self, path: str, source: str) -> None:
         conn = db.connect()
@@ -243,8 +244,7 @@ class IndexManager:
             "ocr_min_confidence": float(cfg.get("ocr", {}).get("min_confidence", 0.45)),
         }
         chunks, meta = parse_file(Path(path), opts)
-        db.replace_chunks(file_id, [c.to_dict() for c in chunks])
-        db.set_file_status(file_id, "ok", None, len(chunks), meta)
+        db.replace_chunks(file_id, (c.to_dict() for c in chunks), meta)
         with self._lock:
             self.progress["added"] += 1
 
@@ -266,7 +266,11 @@ class IndexManager:
     def _walk(self, root: Path, max_depth: int = MAX_SCAN_DEPTH) -> list[str]:
         out: list[str] = []
         root_s = str(root).lower()
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=lambda e: None):
+        # 不完整的扫描结果不能用于删除判断，否则短暂的权限/磁盘错误会清空已有索引。
+        def scan_error(exc: OSError) -> None:
+            raise exc
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=scan_error):
             depth = len(Path(dirpath).relative_to(root).parts) if dirpath != str(root) else 0
             if depth >= max_depth:
                 dirnames[:] = []
@@ -291,19 +295,24 @@ class IndexManager:
 
         kinds 限定只扫哪类根目录（folder/file/disk）；None 表示全扫。
         """
-        stats = {"added": 0, "updated": 0, "removed": 0, "scanned": 0}
+        stats = {"added": 0, "updated": 0, "removed": 0, "scanned": 0, "unavailable": 0}
         conn = db.connect()
         for root in db.list_roots():
             if kinds and (root["kind"] or "folder") not in kinds:
                 continue
             rpath = root["path"]
             if not Path(rpath).exists():
+                # 整个资料源暂不可用时保留登记信息，恢复后可自动重建；
+                # 同时隐藏旧内容，避免已经不存在的文件继续参与问答。
+                for stale in self._files_under(conn, rpath, root["kind"]):
+                    db.set_file_status(int(stale["id"]), "error", "资料源不存在或暂不可用")
+                    stats["unavailable"] += 1
                 continue
             files = self.scan_root(rpath, root["kind"])
             stats["scanned"] += len(files)
             paths = {os.path.normcase(os.path.abspath(f)) for f in files}
             # 清理已删除的文件
-            for k in self._files_under(conn, rpath):
+            for k in self._files_under(conn, rpath, root["kind"]):
                 if os.path.normcase(os.path.abspath(k["path"])) not in paths:
                     db.delete_file(int(k["id"]))
                     stats["removed"] += 1
@@ -394,7 +403,7 @@ class IndexManager:
         return len(rows)
 
     @staticmethod
-    def _files_under(conn, root_path: str) -> list[dict]:
+    def _files_under(conn, root_path: str, kind: str | None = None) -> list[dict]:
         """取出位于 root_path 下的所有已入库文件。
 
         这里不能用 SQL LIKE 直接拼路径：Windows 下库里存的是反斜杠路径，
@@ -405,8 +414,8 @@ class IndexManager:
         root_n = os.path.normcase(os.path.abspath(raw))
         # 根目录本身就是一个文件时（"选择文件"加进来的），按等值匹配；
         # 文件已被删掉时 os.path.isfile 为 False，靠扩展名兜底判断
-        is_file = os.path.isfile(raw) or (
-            not os.path.isdir(raw) and bool(os.path.splitext(raw)[1])
+        is_file = (kind == "file") if kind in ("file", "folder", "disk") else (
+            os.path.isfile(raw) or (not os.path.isdir(raw) and bool(os.path.splitext(raw)[1]))
         )
         prefix = root_n.rstrip("\\/") + os.sep
         drive = os.path.splitdrive(raw)[0]

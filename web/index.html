@@ -10,15 +10,19 @@
 <div class="app">
 
   <!-- ══════════════ 侧边栏 ══════════════ -->
-  <aside class="sidebar">
+  <aside class="sidebar" id="sidebar" aria-label="资料库">
     <div class="brand">
       <div class="brand-mark">EF</div>
-      <div class="brand-name">EveryFind</div>
-      <div class="brand-sub">本地文档检索</div>
+      <div class="brand-copy">
+        <div class="brand-name">EveryFind</div>
+        <div class="brand-sub">你的本地资料库</div>
+      </div>
+      <button class="sidebar-close" id="btn-library-close" aria-label="关闭资料库">×</button>
     </div>
 
     <div class="side-section">
       <div class="side-title">添加资料</div>
+      <div class="side-intro">连接原文件夹持续同步，或拖入文件保存副本</div>
       <button class="add-btn primary" id="btn-add-folder">
         <span class="ai">1</span>
         <span class="at">添加文件夹</span>
@@ -44,7 +48,7 @@
 
     <div class="side-section grow">
       <div class="side-title flex-between">
-        <span>资料库</span>
+        <span>已添加的资料 <b class="library-count" id="library-count">0</b></span>
         <span class="side-tools">
           <button class="mini" id="btn-rescan" title="重新扫描已添加的文件夹">刷新</button>
           <button class="mini" id="btn-reindex" title="全部重新索引">重建</button>
@@ -72,10 +76,12 @@
       <div class="local-badge"><span class="dot"></span>本地运行 · 资料不上传</div>
     </div>
   </aside>
+  <div class="sidebar-scrim" id="sidebar-scrim"></div>
 
   <!-- ══════════════ 主区 ══════════════ -->
   <main class="main">
     <header class="topbar">
+      <button class="library-toggle" id="btn-library" aria-controls="sidebar" aria-expanded="false" aria-label="打开资料库">☰ <span>资料库</span></button>
       <div class="tabs">
         <button class="tab active" data-view="chat">问答</button>
         <button class="tab" data-view="search">全文搜索</button>
@@ -90,12 +96,14 @@
     <section class="view" id="view-chat">
       <div class="chat" id="chat">
         <div class="welcome" id="welcome">
-          <h1>直接问资料，答案有出处。</h1>
-          <p>Word 里的分工，问一句就清楚。所有回答都能点回原文核对。</p>
+          <div class="welcome-kicker"><span class="welcome-dot"></span> 私有资料 · 本机检索</div>
+          <h1>从你的资料里，<br><em>找到有出处的答案。</em></h1>
+          <p>输入问题，EveryFind 会检索本地文档，并把答案对应到原文位置。</p>
+          <div class="examples-label">试试这样提问</div>
           <div class="examples">
-            <button class="example" data-q="验收报告、操作手册、问题清单分别由谁负责？">验收报告、操作手册、问题清单分别由谁负责？</button>
-            <button class="example" data-q="差旅费预算是多少？实际支出又是多少？">差旅费预算是多少？实际支出又是多少？</button>
-            <button class="example" data-q="项目第三阶段是什么计划？">项目第三阶段是什么计划？</button>
+            <button class="example" data-q="验收报告、操作手册、问题清单分别由谁负责？"><span>验收报告、操作手册、问题清单分别由谁负责？</span><b>↗</b></button>
+            <button class="example" data-q="差旅费预算是多少？实际支出又是多少？"><span>差旅费预算是多少？实际支出又是多少？</span><b>↗</b></button>
+            <button class="example" data-q="项目第三阶段是什么计划？"><span>项目第三阶段是什么计划？</span><b>↗</b></button>
           </div>
         </div>
       </div>
@@ -110,7 +118,7 @@
           <button class="scope-pick" id="scope-pick">限定到某个文件</button>
         </div>
         <div class="composer-box">
-          <textarea id="ask-input" rows="1" placeholder="像聊天一样提问，例如：云舟项目交付要求.docx 中，验收报告由谁负责？"></textarea>
+          <textarea id="ask-input" rows="1" placeholder="输入问题，例如：验收报告由谁负责？"></textarea>
           <button class="send" id="btn-send" title="发送">↑</button>
         </div>
         <div class="composer-tip" id="composer-tip">Enter 发送 · Shift+Enter 换行</div>
@@ -120,6 +128,7 @@
     <!-- 全文搜索 -->
     <section class="view hidden" id="view-search">
       <div class="search-wrap">
+        <div class="search-intro"><span class="search-kicker">全文检索</span><h1>在资料中搜索</h1><p>按关键词找到原文，点开结果即可查看完整位置与内容。</p></div>
         <!-- 搜索视图里也要能看到范围：切到这页如果范围条跟着聊天区一起被隐藏，
              用户既不知道结果被限定了，也没法取消限定 -->
         <div class="search-scope hidden" id="scope-bar-search">

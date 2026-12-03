@@ -23,6 +23,7 @@
     scopeDir: null,
     // 问答历史（服务端持久化，这里是界面缓存）
     historyItems: [],
+    historyTotal: 0,
     // 上传失败的条目，可一键重试
     uploadFailed: [],
   };
@@ -46,7 +47,9 @@
     if (!r.ok) {
       let detail = r.statusText;
       try { detail = (await r.json()).detail || detail; } catch (e) { /* noop */ }
-      throw new Error(detail);
+      const error = new Error(detail);
+      error.status = r.status;
+      throw error;
     }
     return r.json();
   }
@@ -137,7 +140,7 @@
         const st = f.status === 'ok' ? 'ok' : (f.status === 'error' ? 'err' : '');
         const stTxt = f.status === 'ok' ? (f.chunk_count + ' 块')
           : (f.status === 'error' ? '失败' : (f.status === 'indexing' ? '索引中' : '等待'));
-        html += '<div class="file-item" data-file="' + f.id + '" data-path="' + esc(f.path) + '">' +
+        html += '<div class="file-item' + (state.scopeFileId === Number(f.id) ? ' active' : '') + '" data-file="' + f.id + '" data-path="' + esc(f.path) + '">' +
           '<span class="ext ' + extClass(f.ext) + '">' + esc(extLabel(f.ext)) + '</span>' +
           '<span class="fn" title="' + esc(f.path) + '">' + esc(f.name) + '</span>' +
           '<span class="st ' + st + '">' + stTxt + '</span></div>';
@@ -148,6 +151,7 @@
 
   function renderStatus(s) {
     const c = s.counts || {};
+    $('#library-count').textContent = c.total || 0;
     $('#stat-files').textContent = (c.ok || 0) + ' 个文件';
     $('#stat-chunks').textContent = (c.chunks || 0) + ' 个内容块';
     // 自动同步出错要能被看到。以前 watcher 把异常整个吞掉，
@@ -182,6 +186,7 @@
     try {
       const r = await api('/api/files');
       state.files = r.files || [];
+      $('#library-count').textContent = state.files.length;
       renderFiles();
     } catch (e) { /* noop */ }
   }
@@ -214,7 +219,9 @@
     });
 
     const files = res.files || [];
-    let html = '<div class="answer-card"><div class="answer-body">' + body + '</div>';
+    let html = '<div class="answer-card"><div class="answer-header"><span class="answer-avatar">EF</span><strong>EveryFind</strong>' +
+      (cited.length ? '<span class="answer-cite-count">' + cited.length + ' 处引用</span>' : '') +
+      '</div><div class="answer-body">' + body + '</div>';
     if (files.length) {
       html += '<button class="evidence-toggle" data-toggle="1">▶ 查看依据 · ' + files.length + ' 个文件</button>';
       html += '<div class="evidence-list hidden">';
@@ -282,6 +289,7 @@
           question: question,
           answer: res.answer || '',
           mode: res.mode || '',
+          degraded: !!res.degraded,
           citations: (res.citations || []).filter(function (c) {
             return cited.indexOf(c.n) >= 0;
           })
@@ -325,7 +333,7 @@
       wait.__question = question;
       wait.innerHTML = renderAnswer(res, question);
       bindAnswer(wait, question);
-      state.history.push({ question: question });
+      state.history.push({ question: question, id: res.history_id || 0 });
       if (state.history.length > 8) state.history.shift();
     } catch (e) {
       wait.innerHTML = '<div class="answer-card"><div class="answer-body">出错了：' + esc(e.message) + '</div></div>';
@@ -385,6 +393,10 @@
       const d = await api('/api/source/' + chunkId + '?question=' + encodeURIComponent(question || ''));
       renderSource(d);
     } catch (e) {
+      if (e.status === 404 && c && c.text) {
+        renderSource(Object.assign({}, c, { stale: true }));
+        return;
+      }
       toast('打开来源失败：' + e.message);
     }
   }
@@ -394,7 +406,9 @@
     $('#src-loc').textContent = d.loc_label + '　·　' + d.file_path;
 
     const body = $('#src-body');
-    body.innerHTML = '<div class="src-note">来自本文档的索引摘录，表格单元格与页码保留。</div>';
+    body.innerHTML = d.stale
+      ? '<div class="src-note">这是历史记录保存的引用快照，原文件可能已变更。</div>'
+      : '<div class="src-note">来自本文档的索引摘录，表格单元格与页码保留。</div>';
 
     let loc = {};
     try { loc = JSON.parse(d.loc_json || '{}'); } catch (e) { loc = {}; }
@@ -443,7 +457,7 @@
           '<span class="fn">' + esc(h.file_name) + '</span>' +
           '<span class="loc">' + esc(h.loc_label) + '</span>' +
           '<span class="score">' + (h.score * 100).toFixed(0) + '%</span></div>' +
-          '<div class="result-text">' + markText(h.snippet, h.spans) + '</div></div>';
+          '<div class="result-text">' + markText(h.snippet, h.snippet_spans) + '</div></div>';
       }).join('');
       $$('.result', box).forEach(function (el) {
         el.addEventListener('click', function () {
@@ -463,6 +477,7 @@
     state.scopeDir = null;
     state.scopeName = name || '';
     applyScopeBar();
+    renderFiles();
     refreshSearchIfActive();
   }
 
@@ -583,6 +598,7 @@
   }
 
   async function openReport() {
+    setLibraryOpen(false);
     const body = $('#rp-body');
     body.innerHTML = '<div class="src-note">正在体检…</div>';
     $('#overlay-report').classList.remove('hidden');
@@ -597,6 +613,7 @@
   /* ───────────────────────── 文件选择器 ───────────────────────── */
 
   async function openPicker(mode) {
+    setLibraryOpen(false);
     state.pickerMode = mode;
     state.pickerPath = '';
     $('#pk-title').textContent = mode === 'disk' ? '选择磁盘'
@@ -647,9 +664,8 @@
       // 限定检索范围：选中后只在这个文件里检索
       $('#overlay-picker').classList.add('hidden');
       const base = path.split(/[\\/]/).pop();
-      const f = (state.files || []).find(function (x) {
-        return x.name === base || x.path === path;
-      });
+      const f = (state.files || []).find(function (x) { return x.path === path; }) ||
+        (state.files || []).find(function (x) { return x.name === base; });
       if (!f) { toast('这个文件还没进资料库，先添加它再限定'); return; }
       setScope(Number(f.id), f.name);
       toast('已限定到 ' + f.name);
@@ -835,10 +851,12 @@
 
   /* ───────────────────────── 问答历史 ───────────────────────── */
 
-  async function refreshHistory() {
+  async function refreshHistory(more) {
     try {
-      const r = await api('/api/history?limit=100');
-      state.historyItems = r.items || [];
+      const offset = more ? state.historyItems.length : 0;
+      const r = await api('/api/history?limit=100&offset=' + offset);
+      state.historyItems = more ? state.historyItems.concat(r.items || []) : (r.items || []);
+      state.historyTotal = r.total || 0;
     } catch (e) { /* noop */ }
   }
 
@@ -875,13 +893,17 @@
           '<span class="hi-time">' + fmtTime(h.ts) + '</span>' +
           '<span class="hi-mode' + (h.mode === 'computed' ? ' c' : '') + '">' + modeLabel(h.mode) + '</span>' +
           (h.file_name ? '<span class="hi-file">' + esc(h.file_name) + '</span>' : '') +
+          '<button class="hi-act" data-view-history="' + h.id + '">查看回答</button>' +
           '<button class="hi-act" data-reask="' + h.id + '">再问一次</button>' +
           '<button class="hi-act danger" data-del="' + h.id + '">删除</button>' +
         '</div></div>';
-    }).join('');
+    }).join('') + (state.historyItems.length < state.historyTotal
+      ? '<button class="hi-more" id="hi-more">加载更多（已显示 ' + state.historyItems.length + ' / ' + state.historyTotal + '）</button>'
+      : '');
   }
 
   async function openHistory() {
+    setLibraryOpen(false);
     $('#overlay-history').classList.remove('hidden');
     $('#hi-body').innerHTML = '<div class="src-note">正在读取…</div>';
     await refreshHistory();
@@ -898,6 +920,30 @@
     inp.dispatchEvent(new Event('input'));
     inp.focus();
     toast('已填入：' + h.question);
+  }
+
+  function viewHistoryAnswer(id) {
+    const h = state.historyItems.find(function (x) { return String(x.id) === String(id); });
+    if (!h) return;
+    const cited = h.cited || [];
+    const files = [];
+    const seen = new Set();
+    (h.citations || []).forEach(function (c) {
+      if (cited.indexOf(c.n) < 0 || seen.has(c.file_id)) return;
+      seen.add(c.file_id);
+      files.push({ file_id: c.file_id, file_name: c.file_name, file_path: c.file_path });
+    });
+    const res = {
+      answer: h.answer, citations: h.citations || [], cited: cited, files: files,
+      mode: h.mode, degraded: h.degraded, expanded: h.expanded
+    };
+    $('#overlay-history').classList.add('hidden');
+    switchView('chat');
+    pushMsg('<div class="bubble">' + esc(h.question) + '</div>', 'msg-user');
+    const card = pushMsg(renderAnswer(res, h.question), 'msg-bot');
+    card.__res = res;
+    card.__question = h.question;
+    bindAnswer(card, h.question);
   }
 
   /* ───────────────────────── 上传进度与重试 ───────────────────────── */
@@ -1058,13 +1104,33 @@
   /* ───────────────────────── 事件绑定 ───────────────────────── */
 
   function switchView(view) {
+    setLibraryOpen(false);
     state.view = view;
     $$('.tab').forEach(function (x) { x.classList.toggle('active', x.dataset.view === view); });
     $('#view-chat').classList.toggle('hidden', view !== 'chat');
     $('#view-search').classList.toggle('hidden', view !== 'search');
   }
 
+  function setLibraryOpen(open) {
+    const mobile = window.matchMedia('(max-width: 700px)').matches;
+    open = !!open && mobile;
+    document.body.classList.toggle('library-open', open);
+    $('#sidebar').inert = mobile && !open;
+    const toggle = $('#btn-library');
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-label', open ? '关闭资料库' : '打开资料库');
+  }
+
   function bind() {
+    setLibraryOpen(false);
+    window.addEventListener('resize', function () {
+      setLibraryOpen(document.body.classList.contains('library-open'));
+    });
+    $('#btn-library').addEventListener('click', function () {
+      setLibraryOpen(!document.body.classList.contains('library-open'));
+    });
+    $('#btn-library-close').addEventListener('click', function () { setLibraryOpen(false); });
+    $('#sidebar-scrim').addEventListener('click', function () { setLibraryOpen(false); });
     $$('.tab').forEach(function (t) {
       t.addEventListener('click', function () {
         switchView(t.dataset.view);
@@ -1114,7 +1180,10 @@
       o.addEventListener('click', function (e) { if (e.target === o) o.classList.add('hidden'); });
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') $$('.overlay').forEach(function (o) { o.classList.add('hidden'); });
+      if (e.key === 'Escape') {
+        $$('.overlay').forEach(function (o) { o.classList.add('hidden'); });
+        setLibraryOpen(false);
+      }
     });
 
     $('#btn-rescan').addEventListener('click', async function () {
@@ -1147,6 +1216,7 @@
           setScopeDir(d, d);
           toast('已限定到目录 ' + d);
         }
+        setLibraryOpen(false);
         return;
       }
       const item = e.target.closest('[data-file]');
@@ -1158,7 +1228,7 @@
       const name = f ? f.name : path.split(/[\\/]/).pop();
       // 点文件 = 把检索范围限定到这个文件，并打开它在内容里的第一处命中
       setScope(Number(id), name);
-      renderFiles();
+      setLibraryOpen(false);
       let r = await api('/api/search?q=' + encodeURIComponent(name) + '&file_id=' + encodeURIComponent(id));
       if (!r.hits || !r.hits.length) {
         // 文件名可能没出现在正文里，退回全局检索来定位原文。
@@ -1198,6 +1268,7 @@
       if (!state.historyItems.length) { toast('没有可清空的记录'); return; }
       await api('/api/history', { method: 'DELETE' });
       await refreshHistory();
+      state.history = [];
       renderHistory();
       toast('已清空问答历史');
     });
@@ -1211,11 +1282,19 @@
       }
     });
     $('#hi-body').addEventListener('click', async function (e) {
+      if (e.target.closest('#hi-more')) {
+        await refreshHistory(true);
+        renderHistory();
+        return;
+      }
+      const viewBtn = e.target.closest('[data-view-history]');
+      if (viewBtn) { viewHistoryAnswer(viewBtn.dataset.viewHistory); return; }
       const reaskBtn = e.target.closest('[data-reask]');
       if (reaskBtn) { reask(reaskBtn.dataset.reask); return; }
       const delBtn = e.target.closest('[data-del]');
       if (delBtn) {
         await api('/api/history/' + delBtn.dataset.del, { method: 'DELETE' });
+        state.history = state.history.filter(function (h) { return String(h.id) !== String(delBtn.dataset.del); });
         await refreshHistory();
         renderHistory();
         toast('已删除该条记录');
@@ -1256,7 +1335,7 @@
     await refreshHistory();
     // 把历史里的最近几轮灌进追问上下文，重启后接着问也能接上
     state.history = state.historyItems.slice(0, 8).map(function (h) {
-      return { question: h.question };
+      return { question: h.question, id: h.id };
     }).reverse();
     try {
       const r = await api('/api/config');

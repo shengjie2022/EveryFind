@@ -18,7 +18,7 @@ def _file_name_hints(query: str) -> list[str]:
     hints: list[str] = []
     conn = db.connect()
     q = query.lower()
-    for r in conn.execute("SELECT name FROM files WHERE name IS NOT NULL"):
+    for r in conn.execute("SELECT name FROM files WHERE status='ok' AND name IS NOT NULL"):
         name = (r["name"] or "").lower()
         stem = name.rsplit(".", 1)[0]
         if len(stem) >= 2 and stem in q:
@@ -38,27 +38,28 @@ def _fts_rows(conn, table: str, match: str, limit: int, file_id: int | None,
     if file_id is None:
         if not dir_clause:
             return conn.execute(
-                f"SELECT rowid, bm25({table}) s FROM {table} "
-                f"WHERE {table} MATCH ? ORDER BY s LIMIT ?",
+                f"SELECT t.rowid AS rowid, bm25({table}) s FROM {table} t "
+                f"JOIN chunks c ON c.id=t.rowid JOIN files f ON f.id=c.file_id "
+                f"WHERE {table} MATCH ? AND f.status='ok' ORDER BY s LIMIT ?",
                 (match, limit),
             ).fetchall()
         return conn.execute(
             f"SELECT t.rowid AS rowid, bm25({table}) s FROM {table} t "
             f"JOIN chunks c ON c.id = t.rowid JOIN files f ON f.id = c.file_id "
-            f"WHERE {table} MATCH ?{dir_clause} ORDER BY s LIMIT ?",
+            f"WHERE {table} MATCH ? AND f.status='ok'{dir_clause} ORDER BY s LIMIT ?",
             (match, *dir_args, limit),
         ).fetchall()
     if not dir_clause:
         return conn.execute(
             f"SELECT t.rowid AS rowid, bm25({table}) s FROM {table} t "
-            f"JOIN chunks c ON c.id = t.rowid "
-            f"WHERE {table} MATCH ? AND c.file_id = ? ORDER BY s LIMIT ?",
+            f"JOIN chunks c ON c.id = t.rowid JOIN files f ON f.id=c.file_id "
+            f"WHERE {table} MATCH ? AND c.file_id = ? AND f.status='ok' ORDER BY s LIMIT ?",
             (match, file_id, limit),
         ).fetchall()
     return conn.execute(
         f"SELECT t.rowid AS rowid, bm25({table}) s FROM {table} t "
         f"JOIN chunks c ON c.id = t.rowid JOIN files f ON f.id = c.file_id "
-        f"WHERE {table} MATCH ? AND c.file_id = ?{dir_clause} ORDER BY s LIMIT ?",
+        f"WHERE {table} MATCH ? AND c.file_id = ? AND f.status='ok'{dir_clause} ORDER BY s LIMIT ?",
         (match, file_id, *dir_args, limit),
     ).fetchall()
 
@@ -106,7 +107,7 @@ def _like_candidates(terms: list[str], limit: int,
             # 词里可能含 % 或 _，不转义会被当成通配符，导致误召回
             esc = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql = ("SELECT c.id FROM chunks c JOIN files f ON f.id=c.file_id "
-                   "WHERE c.text LIKE ? ESCAPE '\\'")
+                   "WHERE c.text LIKE ? ESCAPE '\\' AND f.status='ok'")
             args: list[Any] = [f"%{esc}%"]
             if file_id is not None:
                 sql += " AND c.file_id = ?"
@@ -152,7 +153,7 @@ def search(query: str, limit: int = 20, file_id: int | None = None,
                    f.name AS file_name, f.path AS file_path, f.ext AS file_ext,
                    f.rel_dir AS file_rel_dir
             FROM chunks c JOIN files f ON f.id=c.file_id
-            WHERE c.id IN ({placeholders})""",
+            WHERE c.id IN ({placeholders}) AND f.status='ok'""",
         ids,
     ).fetchall()
 
@@ -181,12 +182,13 @@ def search(query: str, limit: int = 20, file_id: int | None = None,
         score = 0.30 * tok + 0.26 * gram + 0.24 * coverage + 0.12 * term_hit + 0.08 * exact
         if sc.get("like"):
             score += 0.05
-        if any(h in query.lower() for h in hints):
+        if r["file_name"].lower() in hints:
             score += 0.12
         # 短内容块通常更精准
         if len(text) < 40:
             score += 0.02
 
+        excerpt = textutil.snippet(text, query)
         hits.append(
             {
                 "chunk_id": cid,
@@ -201,8 +203,9 @@ def search(query: str, limit: int = 20, file_id: int | None = None,
                 "loc_json": r["loc_json"],
                 "text": text,
                 "score": round(score, 4),
-                "snippet": textutil.snippet(text, query),
+                "snippet": excerpt,
                 "spans": textutil.highlight_spans(text, query),
+                "snippet_spans": textutil.highlight_spans(excerpt, query),
             }
         )
 

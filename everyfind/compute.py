@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from typing import Any
@@ -49,9 +50,7 @@ _RE_TOTAL_ROW = re.compile(
 _RE_DATE = re.compile(r"\d{4}\s*[-/年]\s*\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*日|年|月|日")
 # 「第3阶段」「第 3 季度」这类带序号的文本：里面的数字是编号，不是数量
 _RE_ORDINAL = re.compile(r"第\s*\d")
-_CURRENCY = "¥￥$€£元人民币块"
-
-MAX_CITATIONS = 6
+MAX_CITATIONS = 200
 # 单个文件最多参与多少行计算。超了就整个放弃 —— 少算一半的数比不算更糟。
 MAX_ROWS = 100000
 # 表格行解析结果的缓存（按文件）。重新索引后靠 stamp 失效。
@@ -61,13 +60,13 @@ _ROWS_CACHE_MAX = 32
 
 
 def _file_stamp(conn, file_id: int) -> str:
-    """文件版本的指纹。重新索引后 mtime/块数会变，缓存自然失效。"""
+    """文件版本的指纹；手动重建后也必须失效。"""
     r = conn.execute(
-        "SELECT mtime, status, chunk_count FROM files WHERE id=?", (file_id,)
+        "SELECT mtime, status, chunk_count, indexed_at FROM files WHERE id=?", (file_id,)
     ).fetchone()
     if not r:
         return ""
-    return f"{r['mtime']}|{r['status']}|{r['chunk_count']}"
+    return f"{r['mtime']}|{r['status']}|{r['chunk_count']}|{r['indexed_at']}"
 
 
 def _clean(s: str) -> str:
@@ -93,7 +92,8 @@ def to_num(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     s = str(value or "").strip()
     if not s or _RE_DATE.search(s) or _RE_ORDINAL.search(s):
         return None
@@ -106,22 +106,20 @@ def to_num(value: Any) -> float | None:
     s = s.replace(",", "").replace("，", "")
     # 数字里的千分位空格：「48 000」是一个数，不是两个
     s = re.sub(r"(?<=\d)[ \u3000]+(?=\d)", "", s)
-    s = re.sub(r"^[%s]" % re.escape(_CURRENCY), "", s)
-    s = re.sub(r"[%s%%]+$" % re.escape(_CURRENCY), "", s)
-    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    s = re.sub(r"^[¥￥$€£]", "", s).strip()
+    m = re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(万|亿)?\s*(元|人民币|块|[%％])?", s)
     if not m:
         return None
     # 数字后面跟着「万/亿」要换算，否则「1.5万」会算成 1.5。
     # 尾巴要先去掉空格：「3.5 万元」的尾巴是 " 万元"，不 strip 会漏掉换算。
-    num = float(m.group(0))
-    tail = s[m.end():].strip()
-    if tail.startswith("亿"):
+    num = float(m.group(1))
+    if m.group(2) == "亿":
         num *= 1e8
-    elif tail.startswith("万"):
+    elif m.group(2) == "万":
         num *= 1e4
     if neg:
         num = -num
-    return num
+    return num if math.isfinite(num) else None
 
 
 def fmt_num(v: float) -> str:
@@ -491,6 +489,11 @@ def run(question: str, file_id: int | None = None,
 
     for g_stem, g_unit, g_headers in groups:
         items = [i for h in g_headers for i in num_cols[h]]
+        # 目标列只要存在无法解析的非空值，就不能把其余行的和称为精确结果。
+        # 典型情况是 Excel 公式没有缓存值，解析器会保留「未计算公式：...」。
+        relevant = [i for i in items if named is None or i["row"]["file_id"] == named]
+        if any(i["num"] is None for i in relevant):
+            return None
         values = [i for i in items if i["num"] is not None]
         if op != "count" and len(values) < 2:
             # 只有一行有数字 —— 那不是聚合，是查一个值，交给检索去答
@@ -595,7 +598,18 @@ def run(question: str, file_id: int | None = None,
     if not blocks_info:
         return None
     if len(cited_rows) > MAX_CITATIONS:
-        cited_rows = cited_rows[:MAX_CITATIONS]
+        # 先给每个结果块保留至少一条出处，再补齐其余行。
+        prioritized: list[dict] = []
+        prioritized_ids: set[int] = set()
+        for block in blocks_info:
+            if block["rows"] and id(block["rows"][0]) not in prioritized_ids:
+                prioritized.append(block["rows"][0])
+                prioritized_ids.add(id(block["rows"][0]))
+        for row in cited_rows:
+            if id(row) not in prioritized_ids:
+                prioritized.append(row)
+                prioritized_ids.add(id(row))
+        cited_rows = prioritized[:MAX_CITATIONS]
 
     # 引用编号：正文里必须带 [n]，否则界面上点不出引用徽章
     idx_of = {id(r): i + 1 for i, r in enumerate(cited_rows)}
@@ -605,7 +619,9 @@ def run(question: str, file_id: int | None = None,
             lines.append(header)
         for b in gblocks:
             marks = "".join(f"[{idx_of[id(r)]}]" for r in b["rows"] if id(r) in idx_of)
-            lines.append(b["body"] + ((" " + marks) if marks else ""))
+            shown = sum(1 for r in b["rows"] if id(r) in idx_of)
+            note = f"（展示 {shown}/{len(b['rows'])} 行引用，完整明细请查看原文件）" if shown < len(b["rows"]) else ""
+            lines.append(b["body"] + ((" " + marks) if marks else "") + note)
             for gl in b["group_lines"]:
                 lines.append("　· " + gl)
 

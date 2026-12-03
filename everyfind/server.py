@@ -6,7 +6,6 @@ import ipaddress
 import os
 import platform
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,8 @@ from .indexer import IndexManager
 from .parsers import SUPPORTED_EXTS, is_supported
 
 app = FastAPI(title="EveryFind", docs_url=None, redoc_url=None)
+MAX_UPLOAD_FILES = 20
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
 WEB_DIR = config.resource_dir()
 if WEB_DIR.exists():
@@ -65,6 +66,13 @@ async def _block_cross_site(request, call_next):
         loopback = host == 'localhost'
     if not loopback:
         return JSONResponse(status_code=403, content={"detail": "仅允许本机地址访问"})
+    if request.url.path == '/api/upload':
+        try:
+            declared_size = int(request.headers.get('content-length', '0'))
+        except ValueError:
+            declared_size = 0
+        if declared_size > MAX_UPLOAD_BYTES + 1024 * 1024:
+            return JSONResponse(status_code=413, content={"detail": "单批上传不能超过 512 MB"})
     if request.headers.get('sec-fetch-site') == 'cross-site':
         return JSONResponse(status_code=403, content={"detail": "已拒绝跨站请求"})
     origin = request.headers.get('origin')
@@ -109,7 +117,9 @@ def set_config(payload: dict = Body(...)):
     cfg = config.load_config()
     incoming = payload or {}
     for key in ("llm", "ocr", "index", "retrieve", "ui"):
-        if key in incoming and isinstance(incoming[key], dict):
+        if key in incoming:
+            if not isinstance(incoming[key], dict):
+                raise HTTPException(400, f"{key} 必须是对象")
             cfg[key] = {**(cfg.get(key) or {}), **incoming[key]}
     if incoming.get('clear_api_key') is True:
         cfg['llm']['api_key'] = ''
@@ -189,7 +199,7 @@ def reindex():
 
 
 @app.post("/api/upload")
-async def upload(
+def upload(
     files: list[UploadFile] = File(...),
     paths: str = Form(""),
     dest: str = Form(""),
@@ -199,6 +209,13 @@ async def upload(
     files 与 paths 一一对应，paths 是文件在拖入目录里的相对路径，
     用于还原文件夹结构；paths 缺失时按平铺文件处理。
     """
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(413, f"单批最多上传 {MAX_UPLOAD_FILES} 个文件")
+    per_file_limit = min(
+        int(float(config.load_config()["index"]["max_file_mb"]) * 1024 * 1024),
+        MAX_UPLOAD_BYTES,
+    )
+    total_bytes = 0
     base = (config.data_dir() / "uploads").resolve()
     sub = _safe_rel(dest)
     target = (base / sub) if sub else base
@@ -249,8 +266,20 @@ async def upload(
         try:
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("wb") as fh:
-                shutil.copyfileobj(f.file, fh)
+                file_bytes = 0
+                while chunk := f.file.read(1024 * 1024):
+                    file_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if file_bytes > per_file_limit or total_bytes > MAX_UPLOAD_BYTES:
+                        raise ValueError("文件超过索引大小上限，或单批上传超过 512 MB")
+                    fh.write(chunk)
+        except ValueError as exc:
+            out.unlink(missing_ok=True)
+            results.append({"name": f.filename or "", "rel": rel, "status": "error",
+                            "detail": str(exc)})
+            continue
         except OSError as exc:
+            out.unlink(missing_ok=True)
             results.append({"name": f.filename or "", "rel": rel, "status": "error",
                             "detail": f"写入失败：{exc}"})
             continue
@@ -482,7 +511,7 @@ def clear_history():
 @app.get("/api/history/export")
 def export_history():
     """把全部问答历史导出成 Markdown。"""
-    items = db.list_history(limit=100000)
+    items = db.list_history(limit=-1)
     if not items:
         raise HTTPException(400, "还没有问答记录")
     lines = ["# EveryFind 问答记录", "", f"共 {len(items)} 条 · 导出于 {time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
@@ -550,7 +579,8 @@ def report():
         ext = (r.get("ext") or "").lower() or "(无扩展名)"
         slot = by_ext.setdefault(ext, {"ext": ext, "files": 0, "chunks": 0, "failed": 0})
         slot["files"] += 1
-        slot["chunks"] += int(r.get("chunk_count") or 0)
+        if r.get("status") == "ok":
+            slot["chunks"] += int(r.get("chunk_count") or 0)
 
         try:
             meta = json.loads(r.get('meta') or '{}')
@@ -644,13 +674,22 @@ def _export_headers(ext: str) -> dict:
     }
 
 
+def _export_mode_label(mode: str, degraded: bool = False) -> str:
+    if mode == "llm":
+        return "模型生成 · 已标注引用来源"
+    if mode == "computed":
+        return "表格聚合计算 · 按原始数值计算"
+    if degraded:
+        return "模型调用失败 · 已降级为原文摘录"
+    return "本地原文摘录（未接入模型）"
+
+
 def _export_md(question: str, answer_text: str, citations: list[dict],
-               mode: str, generated: str) -> str:
+               mode: str, generated: str, degraded: bool = False) -> str:
     lines: list[str] = []
     lines.append("# " + (question or "（未命名问题）"))
     lines.append("")
-    lines.append(f"> 由 EveryFind 生成于 {generated}　|　"
-                 + ("模型生成 · 已标注引用来源" if mode == "llm" else "本地原文摘录（未接入模型）"))
+    lines.append(f"> 由 EveryFind 生成于 {generated}　|　" + _export_mode_label(mode, degraded))
     lines.append("")
     lines.append("## 回答")
     lines.append("")
@@ -670,7 +709,7 @@ def _export_md(question: str, answer_text: str, citations: list[dict],
 
 
 def _export_docx(question: str, answer_text: str, citations: list[dict],
-                 mode: str, generated: str) -> bytes:
+                 mode: str, generated: str, degraded: bool = False) -> bytes:
     import io
 
     from docx import Document
@@ -685,7 +724,7 @@ def _export_docx(question: str, answer_text: str, citations: list[dict],
     p = doc.add_paragraph()
     r = p.add_run(
         f"由 EveryFind 生成于 {generated}　|　"
-        + ("模型生成 · 已标注引用来源" if mode == "llm" else "本地原文摘录（未接入模型）")
+        + _export_mode_label(mode, degraded)
     )
     r.font.size = Pt(9)
     r.font.color.rgb = RGBColor(0x8A, 0x97, 0x8F)
@@ -717,13 +756,14 @@ def export(payload: dict = Body(...)):
     question = str(payload.get("question") or "")
     answer_text = str(payload.get("answer") or "")
     mode = str(payload.get("mode") or "")
+    degraded = bool(payload.get("degraded"))
     citations = payload.get("citations") or []
     citations = [c for c in citations if isinstance(c, dict)]
     generated = time.strftime("%Y-%m-%d %H:%M:%S")
 
     if fmt == "docx":
         try:
-            data = _export_docx(question, answer_text, citations, mode, generated)
+            data = _export_docx(question, answer_text, citations, mode, generated, degraded)
         except Exception as exc:
             raise HTTPException(500, f"导出 Word 失败：{exc}")
         return Response(
@@ -732,7 +772,7 @@ def export(payload: dict = Body(...)):
             headers=_export_headers("docx"),
         )
 
-    text = _export_md(question, answer_text, citations, mode, generated)
+    text = _export_md(question, answer_text, citations, mode, generated, degraded)
     return Response(
         content=text.encode("utf-8"),
         media_type="text/markdown; charset=utf-8",

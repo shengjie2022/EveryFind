@@ -6,17 +6,17 @@
 - `POST /api/llm/test`：探测当前模型；`GET /api/ollama/models?base_url=`：列出模型。
 - `GET /api/status`：counts、progress、roots、supported、sync_error、last_scan。
 - `GET/POST /api/roots`：资料源列表 / 输入 path、kind 添加并入队；`DELETE /api/roots/{root_id}` 移除。
-- `POST /api/rescan` 重扫；`POST /api/reindex` 重建，输出统计。
-- `POST /api/upload` multipart：files、可选 JSON paths、dest；输出 files/paths/results（saved/error/skipped）。路径归一化后限定 uploads 根目录。
+- `POST /api/rescan` 重扫；资料源暂不可用时将其文件标为 error，恢复后重新索引；`POST /api/reindex` 重新索引库中已登记的文件，输出统计。启动参数 `--rebuild` 清空索引后重扫已登记资料源及 uploads 副本；扫描失败时保留原索引。
+- `POST /api/upload` multipart：files、可选 JSON paths、dest；输出 files/paths/results（saved/error/skipped）。路径归一化后限定 uploads 根目录；每批最多 20 个文件、512 MB，单文件不超过索引大小上限。
 - `GET /api/files` 列表；`POST /api/files/{id}/reindex` 重新索引；`DELETE /api/files/{id}?from_disk=false` 默认只删索引，为 true 时删除磁盘文件。
 - `POST /api/open`、`POST /api/reveal`：输入 file_id，系统打开/定位；整数非法 400，文件不存在 404。
 - `GET /api/search?q=&file_id=&limit=20&dir=`：输出 query/hits；limit 1..200，否则 422。
-- `POST /api/ask`：question、可选 top_k/file_id/prev_questions/dir；输出 answer、mode、citations/cited/files、history_id；无模型回退本地摘录，不承诺模型联网可用。
-- `GET /api/history?limit=100&offset=0`：items/total；limit 1..1000，offset>=0；`DELETE /api/history/{id}` 删除，`DELETE /api/history` 清空；`GET /api/history/export` 导出 Markdown。
+- `POST /api/ask`：question、可选 top_k/file_id/prev_questions/dir；输出 answer、mode、citations/cited/files、history_id；无模型或模型引用无效时回退本地摘录，不承诺模型联网可用。表格目标列含未计算公式等非数值时不返回不完整的聚合值。
+- `GET /api/history?limit=100&offset=0`：items/total；limit 1..1000，offset>=0；历史按时间与 id 稳定排序，不自动截断；`DELETE /api/history/{id}` 删除，`DELETE /api/history` 清空；`GET /api/history/export` 导出全部 Markdown。
 - `GET /api/folders`：folders/count；`POST /api/resolve`：question、可选 file_id，返回 citations（不调用模型）。
 - `GET /api/report`：summary/by_ext/problems/health/roots；新增部分页 OCR 失败的警告。
 - `GET /api/source/{chunk_id}?question=`：原文定位、高亮；不存在 404。
-- `POST /api/export`：question/answer/citations/mode/format，format=docx 输出 Word，其他值输出 Markdown；带 Content-Disposition 下载文件名。
+- `POST /api/export`：question/answer/citations/mode/format、可选 degraded，format=docx 输出 Word，其他值输出 Markdown；导出注明回答模式，带 Content-Disposition 下载文件名。
 - `GET /api/fs/list?path=`：本机目录/文件列表。
-- 原解析业务数据格式保持兼容；PDF 长页增加多个保留相同 page 定位的分块；Excel 未计算公式保留文本，不计算缓存缺失的公式。
+- 原解析业务数据格式保持兼容；PDF 长页增加多个保留相同 page 定位的分块；Excel 流式读取两份只读工作簿，未计算公式保留文本，不计算缓存缺失的公式。
 - 无其他本仓库上游/下游服务；可选外部模型由用户自行配置。

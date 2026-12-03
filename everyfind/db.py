@@ -1,6 +1,7 @@
 """SQLite 索引库：文件表、内容块表、FTS5 全文索引。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -94,6 +95,14 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def close_thread_connection() -> None:
+    """在线程退出时释放其默认数据库连接，便于 Windows 清理临时库。"""
+    conn = getattr(_local, "conn_default", None)
+    if conn is not None:
+        conn.close()
+        delattr(_local, "conn_default")
+
+
 def init_db(path: Path | None = None) -> None:
     conn = connect(path)
     try:
@@ -132,7 +141,6 @@ def reset_db(path: Path | None = None) -> None:
         conn.executescript(SCHEMA)
     conn.execute("DELETE FROM chunks")
     conn.execute("DELETE FROM files")
-    conn.execute("DELETE FROM roots")
     conn.execute("DELETE FROM chunks_tok")
     conn.execute("DELETE FROM chunks_gram")
     conn.commit()
@@ -222,42 +230,52 @@ def file_counts() -> dict[str, int]:
     for r in conn.execute("SELECT status, COUNT(*) c FROM files GROUP BY status"):
         out[r["status"]] = r["c"]
         out["total"] += r["c"]
-    out["chunks"] = conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"]
+    out["chunks"] = conn.execute(
+        "SELECT COUNT(*) c FROM chunks c JOIN files f ON f.id=c.file_id WHERE f.status='ok'"
+    ).fetchone()["c"]
     return out
 
 
 # ---------------------------------------------------------------- 内容块
 
-def replace_chunks(file_id: int, chunks: Iterable[dict]) -> int:
-    """写入某文件的所有内容块（先清旧块）。"""
+def replace_chunks(file_id: int, chunks: Iterable[dict], meta: dict | None = None) -> int:
+    """原子替换文件内容与状态；任一步失败都保留原有内容块。"""
     conn = connect()
-    old_ids = [r["id"] for r in conn.execute("SELECT id FROM chunks WHERE file_id=?", (file_id,))]
-    for cid in old_ids:
-        conn.execute("DELETE FROM chunks_tok WHERE rowid=?", (cid,))
-        conn.execute("DELETE FROM chunks_gram WHERE rowid=?", (cid,))
-    if old_ids:
-        conn.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
+    try:
+        old_ids = [r["id"] for r in conn.execute("SELECT id FROM chunks WHERE file_id=?", (file_id,))]
+        for cid in old_ids:
+            conn.execute("DELETE FROM chunks_tok WHERE rowid=?", (cid,))
+            conn.execute("DELETE FROM chunks_gram WHERE rowid=?", (cid,))
+        if old_ids:
+            conn.execute("DELETE FROM chunks WHERE file_id=?", (file_id,))
 
-    n = 0
-    for ch in chunks:
-        cur = conn.execute(
-            """INSERT INTO chunks(file_id,ord,loc_type,loc_label,loc_json,text,nchar)
-               VALUES(?,?,?,?,?,?,?)""",
-            (
-                file_id,
-                ch.get("ord", n),
-                ch.get("loc_type", "text"),
-                ch.get("loc_label", ""),
-                ch.get("loc_json"),
-                ch.get("text", ""),
-                len(ch.get("text", "")),
-            ),
+        n = 0
+        for ch in chunks:
+            cur = conn.execute(
+                """INSERT INTO chunks(file_id,ord,loc_type,loc_label,loc_json,text,nchar)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (
+                    file_id,
+                    ch.get("ord", n),
+                    ch.get("loc_type", "text"),
+                    ch.get("loc_label", ""),
+                    ch.get("loc_json"),
+                    ch.get("text", ""),
+                    len(ch.get("text", "")),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            _index_chunk(conn, cid, ch.get("text", ""))
+            n += 1
+        conn.execute(
+            "UPDATE files SET status='ok', error=NULL, chunk_count=?, meta=?, indexed_at=? WHERE id=?",
+            (n, json.dumps(meta or {}, ensure_ascii=False), _now(), file_id),
         )
-        cid = int(cur.lastrowid)
-        _index_chunk(conn, cid, ch.get("text", ""))
-        n += 1
-    conn.commit()
-    return n
+        conn.commit()
+        return n
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _index_chunk(conn: sqlite3.Connection, cid: int, text: str) -> None:
@@ -316,20 +334,13 @@ def add_history(question: str, answer: str, mode: str = "", degraded: bool = Fal
         ),
     )
     conn.commit()
-    hid = int(cur.lastrowid)
-    # 只留最近 500 条：历史表会一直长，不封顶的话索引库会慢慢膨胀
-    conn.execute(
-        "DELETE FROM qa_history WHERE id NOT IN "
-        "(SELECT id FROM qa_history ORDER BY ts DESC LIMIT 500)"
-    )
-    conn.commit()
-    return hid
+    return int(cur.lastrowid)
 
 
 def list_history(limit: int = 100, offset: int = 0) -> list[dict]:
     conn = connect()
     rows = conn.execute(
-        "SELECT * FROM qa_history ORDER BY ts DESC LIMIT ? OFFSET ?",
+        "SELECT * FROM qa_history ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
         (limit, offset),
     ).fetchall()
     return [_history_row(r) for r in rows]
